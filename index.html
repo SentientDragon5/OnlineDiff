@@ -117,6 +117,31 @@ function tokenize(s, mode){
 
 // Returns list of [type, text]; type: 0 same, 1 added, -1 removed
 function diff(a, b){
+  const merged = [];
+  for (const [t, x] of diffTok(a, b, 0)) {
+    const last = merged[merged.length - 1];
+    if (last && last[0] === t) last[1] += x; else merged.push([t, x]);
+  }
+  return merged;
+}
+
+// Largest token grid compared directly; bigger inputs are first split on unchanged paragraphs, then sentences
+const LCS_LIMIT = 4e6;
+const GROUP_ENDS = [
+  t => t.includes('\n'),                                    // paragraph / line
+  t => t.includes('\n') || /[.!?]["'”’)\]]*$/.test(t),      // sentence
+];
+// Splits tokens into groups, each ending at a token that matches the level's boundary test
+function groupTokens(toks, level){
+  const ends = GROUP_ENDS[level], groups = [];
+  let cur = [];
+  for (const t of toks) { cur.push(t); if (ends(t)) { groups.push(cur); cur = []; } }
+  if (cur.length) groups.push(cur);
+  return groups;
+}
+
+// Unmerged token-level diff: list of [type, token]
+function diffTok(a, b, level){
   let s = 0;
   while (s < a.length && s < b.length && a[s] === b[s]) s++;
   let ea = a.length, eb = b.length;
@@ -127,6 +152,21 @@ function diff(a, b){
   const n = am.length, m = bm.length, w = m + 1;
   if (n === 0) bm.forEach(t => ops.push([1, t]));
   else if (m === 0) am.forEach(t => ops.push([-1, t]));
+  else if (n * m > LCS_LIMIT && level < GROUP_ENDS.length) {
+    // Too big to compare token by token: match whole paragraphs (or sentences) first,
+    // then diff the tokens of each changed stretch on its own
+    const ga = groupTokens(am, level), gb = groupTokens(bm, level);
+    const gops = diffTok(ga.map(g => g.join('')), gb.map(g => g.join('')), GROUP_ENDS.length);
+    let ia = 0, ib = 0, k = 0;
+    while (k < gops.length) {
+      if (gops[k][0] === 0) { ga[ia++].forEach(t => ops.push([0, t])); ib++; k++; continue; }
+      const ra = [], rb = [];
+      for (; k < gops.length && gops[k][0] !== 0; k++) {
+        if (gops[k][0] === -1) ra.push(...ga[ia++]); else rb.push(...gb[ib++]);
+      }
+      ops.push(...diffTok(ra, rb, level + 1));
+    }
+  }
   else if (n * m > 40e6) { am.forEach(t => ops.push([-1, t])); bm.forEach(t => ops.push([1, t])); }
   else {
     const L = new Uint16Array((n + 1) * w);
@@ -143,13 +183,7 @@ function diff(a, b){
     while (j < m) ops.push([1, bm[j++]]);
   }
   b.slice(eb).forEach(t => ops.push([0, t]));
-  // merge runs
-  const merged = [];
-  for (const [t, x] of ops) {
-    const last = merged[merged.length - 1];
-    if (last && last[0] === t) last[1] += x; else merged.push([t, x]);
-  }
-  return merged;
+  return ops;
 }
 
 // Smarter character diff: align whole words first, then only look inside words that were actually
@@ -203,8 +237,14 @@ function smartSentence(a, b){
     const dCore = del.slice(pre.length, del.length - post.length);
     const iCore = ins.slice(pre.length, ins.length - post.length);
     if (pre) out.push([0, pre]);
-    if (dCore) out.push([-1, dCore]);
-    if (iCore) out.push([1, iCore]);
+    // Pair paragraphs up so a line break both sides share stays unchanged; extra breaks stay part of the change
+    const dp = dCore.split(/(\n+)/), ip = iCore.split(/(\n+)/);
+    for (let p = 0; p < Math.max(dp.length, ip.length); p++) {
+      const dx = dp[p] || '', ix = ip[p] || '';
+      if (p % 2 && dx && dx === ix) { out.push([0, dx]); continue; }
+      if (dx) out.push([-1, dx]);
+      if (ix) out.push([1, ix]);
+    }
     if (post) out.push([0, post]);
     i = j;
   }
@@ -214,9 +254,7 @@ function smartSentence(a, b){
     const pieces = x.split(/(\n+|\.(?=\s|$))/);
     const res = [];
     for (const p of pieces) {
-      if (!p) continue;
-      if (/^\n+$/.test(p)) res.push([0, p]);
-      else res.push([t, p]);
+      if (p) res.push([t, p]);
     }
     return res;
   };
